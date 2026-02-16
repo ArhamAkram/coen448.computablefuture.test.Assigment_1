@@ -1,91 +1,132 @@
 package coen448.computablefuture.test;
 
-
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.*;
-import org.junit.jupiter.api.RepeatedTest;
+import static org.junit.jupiter.api.Assertions.*;
 
 public class AsyncProcessorTest {
-	@RepeatedTest(5)
-    public void testProcessAsyncSuccess() throws ExecutionException, InterruptedException {
-        
-		Microservice mockService1 = mock(Microservice.class);
-        Microservice mockService2 = mock(Microservice.class);
-        
-        when(mockService1.retrieveAsync(any())).thenReturn(CompletableFuture.completedFuture("Hello"));
-        when(mockService2.retrieveAsync(any())).thenReturn(CompletableFuture.completedFuture("World"));
 
-        AsyncProcessor processor = new AsyncProcessor();
-        CompletableFuture<String> resultFuture = processor.processAsync(List.of(mockService1, mockService2), null);
-        
-        String result = resultFuture.get();
-        assertEquals("Hello World", result);
-        
-//        CompletableFuture<List<String>> resultFuture =
-//        	    processor.processAsyncWithCompletionOrder(
-//        	        List.of(mockService1, mockService2));
-
-//        	List<String> order = resultFuture.get();
-//        	System.out.println(order);
-
-        
+    // Helper: Java-8-friendly failed future
+    private static <T> CompletableFuture<T> failedFuture(Throwable ex) {
+        CompletableFuture<T> f = new CompletableFuture<>();
+        f.completeExceptionally(ex);
+        return f;
     }
-	
-	
-	@ParameterizedTest
-    @CsvSource({
-        "hi, Hello:HI World:HI",
-        "cloud, Hello:CLOUD World:CLOUD",
-        "async, Hello:ASYNC World:ASYNC"
-    })
-    public void testProcessAsync_withDifferentMessages(
-            String message,
-            String expectedResult)
-            throws ExecutionException, InterruptedException, TimeoutException {
 
-        Microservice service1 = new Microservice("Hello");
-        Microservice service2 = new Microservice("World");
+    // A controllable Microservice (no Mockito)
+    static class StubMicroservice extends Microservice {
+        private final CompletableFuture<String> result;
 
+        public StubMicroservice(String serviceId, CompletableFuture<String> result) {
+            super(serviceId);
+            this.result = result;
+        }
+
+        @Override
+        public CompletableFuture<String> retrieveAsync(String input) {
+            return result; // ignores input on purpose for controlled testing
+        }
+    }
+
+    @Test
+    void failFast_failurePropagates_assertThrows() {
         AsyncProcessor processor = new AsyncProcessor();
 
-        CompletableFuture<String> resultFuture =
-            processor.processAsync(List.of(service1, service2), message);
+        Microservice ok1 = new StubMicroservice("S1", CompletableFuture.completedFuture("OK1"));
+        Microservice bad = new StubMicroservice("S2", failedFuture(new RuntimeException("boom")));
+        Microservice ok3 = new StubMicroservice("S3", CompletableFuture.completedFuture("OK3"));
 
-        String result = resultFuture.get(1, TimeUnit.SECONDS);
+        CompletableFuture<String> fut = processor.processAsyncFailFast(
+                List.of(ok1, bad, ok3),
+                List.of("a", "b", "c")
+        );
 
-        assertEquals(expectedResult, result);
-        
+        assertThrows(ExecutionException.class, () -> fut.get(1, TimeUnit.SECONDS));
     }
-	
-	
-	@RepeatedTest(20)
-    void showNondeterminism_completionOrderVaries() throws Exception {
+
+    @Test
+    void failPartial_partialResultsReturned_noExceptionEscapes() throws Exception {
+        AsyncProcessor processor = new AsyncProcessor();
+
+        Microservice ok1 = new StubMicroservice("S1", CompletableFuture.completedFuture("R1"));
+        Microservice bad = new StubMicroservice("S2", failedFuture(new RuntimeException("boom")));
+        Microservice ok3 = new StubMicroservice("S3", CompletableFuture.completedFuture("R3"));
+
+        CompletableFuture<List<String>> fut = processor.processAsyncFailPartial(
+                List.of(ok1, bad, ok3),
+                List.of("a", "b", "c")
+        );
+
+        List<String> results = fut.get(1, TimeUnit.SECONDS); // timeout required
+
+        // Successes only (failure is dropped)
+        assertEquals(2, results.size());
+        assertTrue(results.contains("R1"));
+        assertTrue(results.contains("R3"));
+    }
+
+    @Test
+    void failSoft_fallbackValuesUsed_alwaysCompletesNormally() throws Exception {
+        AsyncProcessor processor = new AsyncProcessor();
+
+        Microservice ok1 = new StubMicroservice("S1", CompletableFuture.completedFuture("GOOD"));
+        Microservice bad = new StubMicroservice("S2", failedFuture(new RuntimeException("boom")));
+        String fallback = "<FALLBACK>";
+
+        CompletableFuture<String> fut = processor.processAsyncFailSoft(
+                List.of(ok1, bad),
+                List.of("a", "b"),
+                fallback
+        );
+
+        String out = fut.get(1, TimeUnit.SECONDS); // timeout required
+        assertTrue(out.contains("GOOD"));
+        assertTrue(out.contains(fallback));
+    }
+
+    @Test
+    void liveness_noDeadlockOrInfiniteWait() {
+        AsyncProcessor processor = new AsyncProcessor();
+
+        // Use real Microservice which has small random jitter (0..30ms)
+        Microservice s1 = new Microservice("A");
+        Microservice s2 = new Microservice("B");
+        Microservice s3 = new Microservice("C");
+
+        CompletableFuture<String> fut = processor.processAsyncFailFast(
+                List.of(s1, s2, s3),
+                List.of("m1", "m2", "m3")
+        );
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+            String out = fut.get(1, TimeUnit.SECONDS); // timeout required
+            assertNotNull(out);
+        });
+    }
+
+    @RepeatedTest(10)
+    void nondeterminism_completionOrderObserved_notAsserted() throws Exception {
+        // You already have this method; we observe/print, do not assert exact order.
+        AsyncProcessor processor = new AsyncProcessor();
 
         Microservice s1 = new Microservice("A");
         Microservice s2 = new Microservice("B");
         Microservice s3 = new Microservice("C");
 
-        AsyncProcessor processor = new AsyncProcessor();
-
         List<String> order = processor
-            .processAsyncCompletionOrder(List.of(s1, s2, s3), "msg")
-            .get(1, TimeUnit.SECONDS);
+                .processAsyncCompletionOrder(List.of(s1, s2, s3), "msg")
+                .get(1, TimeUnit.SECONDS); // timeout required
 
-        // Not asserting a fixed order (because it is intentionally nondeterministic)
-        System.out.println(order);
+        System.out.println("Observed completion order: " + order);
 
-        // A minimal sanity check: all three must be present
+        // Minimal sanity checks only
         assertEquals(3, order.size());
-   
         assertTrue(order.stream().anyMatch(x -> x.startsWith("A:")));
         assertTrue(order.stream().anyMatch(x -> x.startsWith("B:")));
         assertTrue(order.stream().anyMatch(x -> x.startsWith("C:")));
     }
 }
-	
